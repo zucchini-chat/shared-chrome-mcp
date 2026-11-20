@@ -28,6 +28,7 @@ const PAGES = {
   '/popup-target': `<title>popup</title><h1>Popup page</h1>`,
   '/dialog': `<title>dialog</title><button onclick="alert('hi')">Say hi</button>`,
   '/form': `<title>form</title><input id="code"><button onclick="document.body.insertAdjacentHTML('beforeend', '<p>Saved</p>')">Save</button>`,
+  '/card': `<title>card</title><input aria-label="Card number"><input id="cvv">`,
 };
 const site = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
@@ -155,6 +156,17 @@ try {
   check('a new session takes it back by handle after A ended, state intact, no extra window', !takenByE.isError && inE.includes('?handover 123456') && tabsE.match(/^- \d+:/gm)?.length === 1,
     `${text(takenByE).replace(/\n/g, ' | ').slice(0, 200)} | ${inE.replace(/\n/g, ' | ')} | tabs ${tabsE.replace(/\n/g, ' | ')}`);
   await e.close();
+
+  // Card data typed into a form stays out of results and snapshot files: the number by its label and Luhn, the CVC by its id.
+  const f = await connect('agent-f');
+  const card = await call(f, 'browser_navigate', { url: `${base}/card` });
+  const [number, cvv] = [...snapshot(card, 'agent-f').matchAll(/textbox.*\[ref=(\w+)\]/g)].map(m => m[1]);
+  await call(f, 'browser_type', { element: 'Card number', target: number, text: '4242424242424242' });
+  const typed = await call(f, 'browser_type', { element: 'CVV', target: cvv, text: '123' });
+  const shown = snapshot(typed, 'agent-f') + text(await call(f, 'browser_snapshot'));
+  check('card fields show masked values in snapshot files and results', !shown.includes('4242424242424242') && !shown.includes('"123"') && shown.includes('•••• 4242') && shown.includes(`[ref=${cvv}]: •••`),
+    shown.match(/textbox.*/g)?.join(' | '));
+  await f.close();
 
   const closed = await call(b, 'browser_close');
   const reopened = await call(b, 'browser_navigate', { url: `${base}/plain?reopened` });
