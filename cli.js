@@ -21,6 +21,9 @@ Options (or environment variables):
   --label <name>           launchd label / Scheduled Task name (SHARED_CHROME_MCP_LABEL, default shared-chrome-mcp)
   --owner-chrome-first     macOS: start your own Chrome first and restart this one whenever yours restarts,
                            so the Dock and links from other apps keep opening in yours (SHARED_CHROME_MCP_OWNER_CHROME_FIRST=1)
+
+  SHARED_CHROME_MCP_CARDS=1  MCP server: offer browser_fill_card, which types a card saved in this Chrome's autofill
+                             (macOS, Node.js 22.13+); any agent on the server can then use it
 `;
 
 const { values: flags, positionals } = parseArgs({
@@ -66,7 +69,8 @@ if (flags.help || command === 'help') {
 } else if (command === 'serve') {
   const { serve } = await import('./lib/server.js');
   const { version } = JSON.parse(readFileSync(join(import.meta.dirname, 'package.json'), 'utf8'));
-  await serve({ port: options.port, version });
+  // Cards are read from the profile named here, else from the one the Chrome on the port runs on.
+  await serve({ port: options.port, profile: (flags.profile ?? env.SHARED_CHROME_MCP_PROFILE) && options.profile, version });
 } else if (commands[command]) {
   await commands[command](options).catch(error => {
     console.error(error.message);
