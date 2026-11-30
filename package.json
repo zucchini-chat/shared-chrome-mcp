@@ -15,7 +15,7 @@
     "node": ">=20.11"
   },
   "scripts": {
-    "test": "node --test test/owner.test.js test/mask-cards.test.js",
+    "test": "node --test test/owner.test.js test/mask-cards.test.js test/human.test.js",
     "smoke": "node test/smoke.js"
   },
   "dependencies": {

@@ -7,8 +7,11 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { createCipheriv } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { KEY } from '../lib/cards.js';
 
 const { chromium } = createRequire(import.meta.resolve('@playwright/mcp'))('playwright-core');
 const PORT = Number(process.env.SMOKE_PORT ?? 9333);
@@ -29,6 +32,15 @@ const PAGES = {
   '/dialog': `<title>dialog</title><button onclick="alert('hi')">Say hi</button>`,
   '/form': `<title>form</title><input id="code"><button onclick="document.body.insertAdjacentHTML('beforeend', '<p>Saved</p>')">Save</button>`,
   '/card': `<title>card</title><input aria-label="Card number"><input id="cvv">`,
+  '/checkout': `<title>checkout</title><input aria-label="Card number" id="n"><input aria-label="Expiry" id="exp"><select aria-label="Month" id="mm"><option>MM</option><option>12</option></select><input aria-label="Security code" id="cvc">`,
+  // What anti-fraud scripts see: pointer moves, key presses, how long a press lasts, and who calls the page's own DOM methods.
+  '/human': `<title>human</title><input aria-label="Name"><button>Go</button><script>
+    const d = document.body.dataset; d.moves = d.keys = 0;
+    addEventListener('mousemove', () => d.moves++);
+    addEventListener('keydown', () => d.keys++);
+    let down; addEventListener('mousedown', () => { down = performance.now(); d.movesBeforePress = d.moves; });
+    addEventListener('mouseup', () => d.held = Math.round(performance.now() - down));
+    document.getElementsByClassName = new Proxy(document.getElementsByClassName, { apply: (f, self, args) => { d.seen = 'yes'; return Reflect.apply(f, self, args); } });</script>`,
 };
 const site = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
@@ -45,6 +57,17 @@ const text = r => r.content.filter(p => p.type === 'text').map(p => p.text).join
 // Playwright MCP writes an action's snapshot to a file, relative to the server's cwd, and links it.
 const snapshot = (r, session) => { const file = text(r).match(/^- \[Snapshot\]\((.+)\)$/m)?.[1]; return file ? readFileSync(join(work, session, file), 'utf8') : text(r); };
 
+// A card saved in autofill, the way Chrome stores one on the mock keychain. Chrome replaces a Web Data it did not
+// make and locks its own, so the card sits in a profile of its own that only the card session reads.
+const cards = join(work, 'cards');
+mkdirSync(join(cards, 'Default'), { recursive: true });
+const encrypt = value => { const c = createCipheriv('aes-128-cbc', KEY, Buffer.alloc(16, ' ')); return Buffer.concat([Buffer.from('v10'), c.update(value), c.final()]); };
+const webData = new DatabaseSync(join(cards, 'Default', 'Web Data'));
+webData.exec('create table credit_cards (guid text, expiration_month int, expiration_year int, card_number_encrypted blob); create table local_stored_cvc (guid text, value_encrypted blob)');
+webData.prepare('insert into credit_cards values (?, ?, ?, ?)').run('g1', 12, 2030, encrypt('4242424242424242'));
+webData.prepare('insert into local_stored_cvc values (?, ?)').run('g1', encrypt('123'));
+webData.close();
+
 const chrome = spawn(process.execPath, [CLI, 'start', '--port', String(PORT), '--profile', profile], { stdio: ['ignore', 'inherit', 'inherit'] });
 let observer;
 const sessions = [];
@@ -60,10 +83,10 @@ try {
   const pageAt = url => context.pages().find(p => p.url() === url);
   const windowOf = async page => (await (await context.newCDPSession(page)).send('Browser.getWindowForTarget')).windowId;
 
-  const connect = async (name, port = PORT) => {
+  const connect = async (name, port = PORT, env = {}) => {
     const client = new Client({ name, version: '0' });
     mkdirSync(join(work, name)); // a project folder of its own, as agents usually have
-    await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, '--port', String(port)], cwd: join(work, name), stderr: 'inherit' }));
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, '--port', String(port)], cwd: join(work, name), stderr: 'inherit', env: { ...process.env, ...env } }));
     sessions.push(client);
     return client;
   };
@@ -167,6 +190,31 @@ try {
   check('card fields show masked values in snapshot files and results', !shown.includes('4242424242424242') && !shown.includes('"123"') && shown.includes('•••• 4242') && shown.includes(`[ref=${cvv}]: •••`),
     shown.match(/textbox.*/g)?.join(' | '));
   await f.close();
+
+  const h = await connect('agent-h');
+  const form = snapshot(await call(h, 'browser_navigate', { url: `${base}/human` }), 'agent-h');
+  const [field, go] = [/textbox "Name" \[ref=(\w+)\]/, /button "Go" \[ref=(\w+)\]/].map(re => form.match(re)?.[1]);
+  await call(h, 'browser_type', { element: 'Name', target: field, text: 'Ivan P' });
+  await call(h, 'browser_click', { element: 'Go', target: go });
+  await call(h, 'browser_evaluate', { function: '() => document.getElementsByClassName("x").length' });
+  const seen = await pageAt(`${base}/human`).evaluate(() => ({ ...document.body.dataset, value: document.querySelector('input').value }));
+  check('typing presses each key, the pointer travels before a press, a press lasts', seen.value === 'Ivan P' && +seen.keys >= 6 && +seen.movesBeforePress >= 8 && +seen.held >= 40, JSON.stringify(seen));
+  check("an agent's script is invisible to the page's own DOM methods", !seen.seen, JSON.stringify(seen));
+  const tools = (await h.listTools()).tools.map(t => t.name);
+  check('no card tool unless turned on', !tools.includes('browser_fill_card'));
+  await h.close();
+
+  const g = await connect('agent-g', PORT, { SHARED_CHROME_MCP_CARDS: '1', SHARED_CHROME_MCP_PROFILE: cards });
+  const checkout = snapshot(await call(g, 'browser_navigate', { url: `${base}/checkout` }), 'agent-g');
+  const refOf = name => checkout.match(new RegExp(`"${name}" \\[ref=(\\w+)\\]`))?.[1];
+  const unknownCard = await call(g, 'browser_fill_card', { last4: '0000', number: refOf('Card number'), expiry: refOf('Expiry'), cvc: refOf('Security code') });
+  const filled = await call(g, 'browser_fill_card', { last4: '4242', number: refOf('Card number'), expiry: refOf('Expiry'), cvc: refOf('Security code') });
+  const split = await call(g, 'browser_fill_card', { last4: '4242', number: refOf('Card number'), expiry: `${refOf('Month')}, #exp`, cvc: refOf('Security code') });
+  const values = await pageAt(`${base}/checkout`).evaluate(() => [n.value, exp.value, mm.value, cvc.value].join(' '));
+  check('browser_fill_card types the saved card, split expiry too, and tells the agent none of it',
+    !filled.isError && !split.isError && unknownCard.isError && values === '4242424242424242 2030 12 123' && ![filled, split].some(r => /4242424242|123/.test(text(r))),
+    `${values} | ${text(unknownCard).slice(0, 100)} | ${text(filled).slice(0, 100)} | ${text(split).slice(0, 100)}`);
+  await g.close();
 
   const closed = await call(b, 'browser_close');
   const reopened = await call(b, 'browser_navigate', { url: `${base}/plain?reopened` });
