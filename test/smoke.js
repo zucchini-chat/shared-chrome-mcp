@@ -68,6 +68,20 @@ webData.prepare('insert into credit_cards values (?, ?, ?, ?)').run('g1', 12, 20
 webData.prepare('insert into local_stored_cvc values (?, ?)').run('g1', encrypt('123'));
 webData.close();
 
+// Whose window is on top of the screen, as the person at the Mac sees it. Unknown elsewhere, and while the screen
+// is locked: nobody sees it then, and no app can take the front back.
+const mac = process.platform === 'darwin';
+const FRONT = `ObjC.import('CoreGraphics'); const read = ref => ObjC.deepUnwrap(ObjC.castRefToObject(ref));
+  read($.CGSessionCopyCurrentDictionary()).CGSSessionScreenIsLocked ? 0
+    : read($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, 0)).find(w => w.kCGWindowLayer === 0)?.kCGWindowOwnerPID`;
+const frontPid = () => mac && Number(execFileSync('osascript', ['-l', 'JavaScript', '-e', FRONT], { encoding: 'utf8' })) || undefined;
+const owner = frontPid();
+let chromePid;
+// The launch and each hand-over put the test Chrome in front: give the front back to whatever the person was in.
+const giveBack = () => {
+  if (owner && frontPid() === chromePid) try { execFileSync('osascript', ['-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${owner}) to true`]); } catch {}
+};
+
 const chrome = spawn(process.execPath, [CLI, 'start', '--port', String(PORT), '--profile', profile], { stdio: ['ignore', 'inherit', 'inherit'] });
 let observer;
 const sessions = [];
@@ -77,6 +91,8 @@ try {
     if (await fetch(`http://127.0.0.1:${PORT}/json/version`).then(() => true, () => false)) break;
     await sleep(500);
   }
+  if (mac) chromePid = Number(execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n').find(line => line.includes(`--user-data-dir=${profile} `) && !line.includes('--type='))?.trim().split(' ')[0]);
+  giveBack();
   observer = await chromium.connectOverCDP(`http://127.0.0.1:${PORT}`);
   const context = observer.contexts()[0];
   context.on('dialog', () => {}); // or this observer would dismiss the sessions' dialogs
@@ -115,6 +131,14 @@ try {
   const tabsA = text(await call(a, 'browser_tabs', { action: 'list' }));
   check('a session lists only its own tabs', tabsA.includes('/slow') && !tabsA.includes('/plain') && !tabsA.includes('about:blank'), tabsA.replace(/\n/g, ' | ').slice(0, 200));
 
+  const frontBefore = frontPid();
+  for (const args of [{ action: 'new' }, { action: 'select', index: 0 }, { action: 'new', isolatedContext: 'quiet' }, { action: 'select', index: 0 }, { action: 'close', index: 2 }, { action: 'close', index: 1 }])
+    await call(a, 'browser_tabs', args);
+  const frontAfter = frontPid();
+  giveBack();
+  check('opening, selecting and closing tabs, also in an isolated context, brings no window to the front', frontBefore !== chromePid && frontAfter !== chromePid,
+    `test Chrome ${chromePid}, in front before ${frontBefore}, after ${frontAfter}`);
+
   const ref = snapshot(navB, 'agent-b').match(/link "Open popup" \[ref=(\w+)\]/)?.[1];
   const clicked = await call(b, 'browser_click', { element: 'Open popup link', target: ref });
   const tabsB = text(await call(b, 'browser_tabs', { action: 'list' }));
@@ -142,12 +166,14 @@ try {
   await call(a, 'browser_navigate', { url: `${base}/form?handover` });
   const handed = await call(a, 'browser_hand_over', { note: 'Solve the captcha' });
   const handle = text(handed).match(/with handle (\w+)/)?.[1];
+  const handedFront = frontPid();
+  giveBack();
   const [tabsAfter, tabsOfB] = await Promise.all([a, b].map(async c => text(await call(c, 'browser_tabs', { action: 'list' }))));
   const human = pageAt(`${base}/form?handover`);
   const handedTitle = await human?.title();
-  check('a handed-over window leaves the session, titled with the note, and no other session sees it',
-    !handed.isError && !!handle && !tabsAfter.includes('handover') && tabsAfter.includes('/busy') && !tabsOfB.includes('handover') && handedTitle === 'Solve the captcha - form',
-    `${text(handed).slice(0, 150)} | title ${handedTitle} | tabs ${tabsAfter.replace(/\n/g, ' | ').slice(0, 200)}`);
+  check('a handed-over window comes to the front, leaves the session, titled with the note, and no other session sees it',
+    !handed.isError && !!handle && (handedFront === undefined || handedFront === chromePid) && !tabsAfter.includes('handover') && tabsAfter.includes('/busy') && !tabsOfB.includes('handover') && handedTitle === 'Solve the captcha - form',
+    `${text(handed).slice(0, 150)} | in front ${handedFront} | title ${handedTitle} | tabs ${tabsAfter.replace(/\n/g, ' | ').slice(0, 200)}`);
 
   // A tab Playwright MCP lists but the session's pages do not: take_back must still select the handed-over one.
   await call(a, 'browser_tabs', { action: 'new', isolatedContext: 'other' });
@@ -158,12 +184,15 @@ try {
   const takenAt = Date.now();
   await typing;
   const inA = text(await call(a, 'browser_evaluate', { function: '() => location.search + " " + code.value + " " + document.title' }));
-  check('take_back waits for the page signal, then the same page is the current tab again, not an isolated-context tab, without the note', !taken.isError && takenAt > savingAt && inA.includes('"?handover 123456 form"'),
-    `${text(taken).replace(/\n/g, ' | ').slice(0, 200)} | ${inA.replace(/\n/g, ' | ')}`);
+  const takenFront = frontPid();
+  check('take_back waits for the page signal, then the same page is the current tab again, not an isolated-context tab, without the note, and not in front',
+    !taken.isError && takenAt > savingAt && inA.includes('"?handover 123456 form"') && takenFront !== chromePid,
+    `${text(taken).replace(/\n/g, ' | ').slice(0, 200)} | ${inA.replace(/\n/g, ' | ')} | in front ${takenFront}`);
   const unknown = await call(b, 'browser_take_back', { handle: 'NOPE' });
   check('take_back with an unknown handle is refused', unknown.isError && text(unknown).includes('No window with handle'), text(unknown).slice(0, 120));
 
   const handedAgain = await call(a, 'browser_hand_over');
+  giveBack();
   await a.close();
   for (let i = 0; i < 40 && pageAt(`${base}/busy`); i++) await sleep(250);
   check('closing session A closes its window', !pageAt(`${base}/busy`));
