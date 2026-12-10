@@ -16,6 +16,16 @@ import { KEY } from '../lib/cards.js';
 const { chromium } = createRequire(import.meta.resolve('@playwright/mcp'))('playwright-core');
 const PORT = Number(process.env.SMOKE_PORT ?? 9333);
 if (PORT === 9222) throw new Error('Refusing to test on 9222: that is where a real shared Chrome usually runs.');
+// Its windows open over whatever the person at the Mac is working in, and hand-overs bring them to the front:
+// run it only while nobody is at it (idle 10 minutes, or the screen locked), unless SMOKE_ANYWAY=1.
+if (process.platform === 'darwin' && process.env.SMOKE_ANYWAY !== '1') {
+  const idle = Number(execFileSync('ioreg', ['-c', 'IOHIDSystem'], { encoding: 'utf8' }).match(/"HIDIdleTime" = (\d+)/)?.[1] ?? 0) / 1e9;
+  const locked = execFileSync('ioreg', ['-n', 'Root', '-d1'], { encoding: 'utf8' }).includes('"CGSSessionScreenIsLocked"=Yes');
+  if (!locked && idle < 600) {
+    console.log(`Not now: someone used this Mac ${Math.round(idle)} s ago, and the smoke test's windows would open over their work. It runs once the Mac has been idle 10 minutes or its screen is locked; SMOKE_ANYWAY=1 runs it anyway.`);
+    process.exit(75);
+  }
+}
 const CLI = fileURLToPath(new URL('../cli.js', import.meta.url));
 const work = mkdtempSync(join(tmpdir(), 'shared-chrome-mcp-smoke-'));
 const profile = join(work, 'profile');
