@@ -21,6 +21,8 @@ Options (or environment variables):
   --label <name>           launchd label / Scheduled Task name (SHARED_CHROME_MCP_LABEL, default shared-chrome-mcp)
   --owner-chrome-first     macOS: start your own Chrome first and restart this one whenever yours restarts,
                            so the Dock and links from other apps keep opening in yours (SHARED_CHROME_MCP_OWNER_CHROME_FIRST=1)
+  --desktop <n>            macOS: keep this Chrome's windows on desktop n of the main display, as Mission Control
+                           numbers them (SHARED_CHROME_MCP_DESKTOP)
 
   SHARED_CHROME_MCP_CARDS=1  MCP server: offer browser_fill_card, which types a card saved in this Chrome's autofill
                              (macOS, Node.js 22.13+); any agent on the server can then use it
@@ -34,6 +36,7 @@ const { values: flags, positionals } = parseArgs({
     chrome: { type: 'string' },
     label: { type: 'string' },
     'owner-chrome-first': { type: 'boolean' },
+    desktop: { type: 'string' },
     help: { type: 'boolean', short: 'h' },
   },
 });
@@ -59,6 +62,7 @@ const options = {
   chrome: flags.chrome ?? env.SHARED_CHROME_MCP_CHROME ?? defaultChrome(),
   label: flags.label ?? env.SHARED_CHROME_MCP_LABEL ?? 'shared-chrome-mcp',
   ownerChromeFirst: flags['owner-chrome-first'] ?? env.SHARED_CHROME_MCP_OWNER_CHROME_FIRST === '1',
+  desktop: flags.desktop ?? env.SHARED_CHROME_MCP_DESKTOP,
 };
 
 const command = positionals[0] ?? 'serve';
