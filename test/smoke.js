@@ -189,6 +189,7 @@ try {
   await call(a, 'browser_tabs', { action: 'new', isolatedContext: 'other' });
   // The human types a code and saves; take_back waits for "Saved" and returns the page as they left it.
   let savingAt;
+  const takingFront = frontPid();
   const typing = sleep(1000).then(() => human.fill('#code', '123456')).then(() => { savingAt = Date.now(); return human.click('button'); });
   const taken = await call(a, 'browser_take_back', { handle, text: 'Saved' });
   const takenAt = Date.now();
@@ -197,7 +198,7 @@ try {
   const takenFront = frontPid();
   check('take_back waits for the page signal, then the same page is the current tab again, not an isolated-context tab, without the note, and not in front',
     !taken.isError && takenAt > savingAt && inA.includes('"?handover 123456 form"') && takenFront !== chromePid,
-    `${text(taken).replace(/\n/g, ' | ').slice(0, 200)} | ${inA.replace(/\n/g, ' | ')} | in front ${takenFront}`);
+    `${text(taken).replace(/\n/g, ' | ').slice(0, 200)} | ${inA.replace(/\n/g, ' | ')} | in front ${takingFront} before, ${takenFront} after`);
   const unknown = await call(b, 'browser_take_back', { handle: 'NOPE' });
   check('take_back with an unknown handle is refused', unknown.isError && text(unknown).includes('No window with handle'), text(unknown).slice(0, 120));
 
