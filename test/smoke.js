@@ -108,6 +108,13 @@ try {
     else if (owner) try { execFileSync('osascript', ['-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${owner}) to true`]); } catch {}
     return front;
   };
+  // Chrome makes itself the front app as it opens its startup window, but that window can reach the top of the screen
+  // after CDP answers. Give the front back only once it is there (or after 5 s), or it comes up over the owner's app later.
+  for (const until = Date.now() + 5000; Date.now() < until;) {
+    const front = frontPid();
+    if (front === undefined || front === chromePid) break;
+    await sleep(200);
+  }
   giveBack();
   observer = await chromium.connectOverCDP(`http://127.0.0.1:${PORT}`);
   const context = observer.contexts()[0];
