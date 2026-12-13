@@ -100,6 +100,7 @@ try {
   }
   // Known on every OS, so an unknown front never counts as the test Chrome's.
   const chromePid = profilePid(profile);
+  if (!chromePid) throw new Error(`No Chrome runs on the test profile ${profile}, so there is nothing to test: is another Chrome already on port ${PORT}?`);
   // Whose window is in front after a step. The launch and each hand-over put the test Chrome there: give the front back.
   const giveBack = () => {
     const front = frontPid();
@@ -146,12 +147,15 @@ try {
   const tabsA = text(await call(a, 'browser_tabs', { action: 'list' }));
   check('a session lists only its own tabs', tabsA.includes('/slow') && !tabsA.includes('/plain') && !tabsA.includes('about:blank'), tabsA.replace(/\n/g, ' | ').slice(0, 200));
 
-  // Each step with what its reply's tab list must show.
+  // A browser_tabs reply's tab list in short: * for the current tab, o for any other, q after the one in the isolated context.
+  const tabMarks = reply => (reply.split(/^### /m).find(section => section.startsWith('Result\n'))?.match(/^- \d+:.*$/gm) ?? [])
+    .map(tab => (tab.includes(': (current)') ? '*' : 'o') + (tab.endsWith('[isolatedContext: quiet]') ? 'q' : '')).join(' ');
+  // Each step with the tab list it must leave.
   const fronts = [giveBack()], tabErrors = [];
-  for (const [args, shows] of [[{ action: 'new' }, ''], [{ action: 'select', index: 0 }, '- 0: (current)'], [{ action: 'new', isolatedContext: 'quiet' }, '[isolatedContext: quiet]'],
-    [{ action: 'select', index: 0 }, '- 0: (current)'], [{ action: 'close', index: 2 }, ''], [{ action: 'close', index: 1 }, '']]) {
-    const step = await call(a, 'browser_tabs', args);
-    if (step.isError || !text(step).includes(shows)) tabErrors.push(text(step));
+  for (const [args, marks] of [[{ action: 'new' }, 'o *'], [{ action: 'select', index: 0 }, '* o'], [{ action: 'new', isolatedContext: 'quiet' }, 'o o *q'],
+    [{ action: 'select', index: 0 }, '* o oq'], [{ action: 'select', index: 2 }, 'o o *q'], [{ action: 'close', index: 2 }, 'o *'], [{ action: 'close', index: 1 }, '*']]) {
+    const step = text(await call(a, 'browser_tabs', args));
+    if (tabMarks(step) !== marks) tabErrors.push(`${JSON.stringify(args)}: ${step}`);
     fronts.push(giveBack());
   }
   check('opening, selecting and closing tabs, also in an isolated context, brings no window to the front', !tabErrors.length && !fronts.includes(chromePid),
