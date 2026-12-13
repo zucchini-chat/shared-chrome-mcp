@@ -86,15 +86,8 @@ const FRONT = `ObjC.import('CoreGraphics'); const read = ref => ObjC.deepUnwrap(
   read($.CGSessionCopyCurrentDictionary()).CGSSessionScreenIsLocked ? 0
     : read($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, 0)).find(w => w.kCGWindowLayer === 0)?.kCGWindowOwnerPID`;
 const frontPid = () => mac && Number(execFileSync('osascript', ['-l', 'JavaScript', '-e', FRONT], { encoding: 'utf8' })) || undefined;
-const owner = frontPid();
-let chromePid;
-// Whose window is in front after a step. The launch and each hand-over put the test Chrome there: give the front back
-// to whatever the person was in.
-const giveBack = () => {
-  const front = frontPid();
-  if (owner && front === chromePid) try { execFileSync('osascript', ['-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${owner}) to true`]); } catch {}
-  return front;
-};
+// The app the person is in: the last one seen in front other than the test Chrome.
+let owner = frontPid();
 
 const chrome = spawn(process.execPath, [CLI, 'start', '--port', String(PORT), '--profile', profile], { stdio: ['ignore', 'inherit', 'inherit'] });
 let observer;
@@ -106,7 +99,14 @@ try {
     await sleep(500);
   }
   // Known on every OS, so an unknown front never counts as the test Chrome's.
-  chromePid = profilePid(profile);
+  const chromePid = profilePid(profile);
+  // Whose window is in front after a step. The launch and each hand-over put the test Chrome there: give the front back.
+  const giveBack = () => {
+    const front = frontPid();
+    if (front !== chromePid) owner = front ?? owner;
+    else if (owner) try { execFileSync('osascript', ['-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${owner}) to true`]); } catch {}
+    return front;
+  };
   giveBack();
   observer = await chromium.connectOverCDP(`http://127.0.0.1:${PORT}`);
   const context = observer.contexts()[0];
@@ -146,15 +146,16 @@ try {
   const tabsA = text(await call(a, 'browser_tabs', { action: 'list' }));
   check('a session lists only its own tabs', tabsA.includes('/slow') && !tabsA.includes('/plain') && !tabsA.includes('about:blank'), tabsA.replace(/\n/g, ' | ').slice(0, 200));
 
-  // Closing tab 2 fails unless the isolated tab opened.
-  const frontBefore = frontPid(), fronts = [], tabErrors = [];
-  for (const args of [{ action: 'new' }, { action: 'select', index: 0 }, { action: 'new', isolatedContext: 'quiet' }, { action: 'select', index: 0 }, { action: 'close', index: 2 }, { action: 'close', index: 1 }]) {
+  // Each step with what its reply's tab list must show.
+  const fronts = [giveBack()], tabErrors = [];
+  for (const [args, shows] of [[{ action: 'new' }, ''], [{ action: 'select', index: 0 }, '- 0: (current)'], [{ action: 'new', isolatedContext: 'quiet' }, '[isolatedContext: quiet]'],
+    [{ action: 'select', index: 0 }, '- 0: (current)'], [{ action: 'close', index: 2 }, ''], [{ action: 'close', index: 1 }, '']]) {
     const step = await call(a, 'browser_tabs', args);
-    if (step.isError) tabErrors.push(text(step));
+    if (step.isError || !text(step).includes(shows)) tabErrors.push(text(step));
     fronts.push(giveBack());
   }
-  check('opening, selecting and closing tabs, also in an isolated context, brings no window to the front', !tabErrors.length && ![frontBefore, ...fronts].includes(chromePid),
-    `test Chrome ${chromePid}, in front before ${frontBefore}, after each step ${fronts.map(String)} ${tabErrors.join(' | ')}`);
+  check('opening, selecting and closing tabs, also in an isolated context, brings no window to the front', !tabErrors.length && !fronts.includes(chromePid),
+    `test Chrome ${chromePid}, in front before and after each step ${fronts.map(String)} ${tabErrors.join(' | ')}`);
 
   const ref = snapshot(navB, 'agent-b').match(/link "Open popup" \[ref=(\w+)\]/)?.[1];
   const clicked = await call(b, 'browser_click', { element: 'Open popup link', target: ref });
@@ -195,7 +196,7 @@ try {
     `${text(handed).slice(0, 150)} | in front ${handingFront} before, ${handedFront} after | title ${handedTitle} | tabs ${tabsAfter.replace(/\n/g, ' | ').slice(0, 200)}`);
 
   // A tab Playwright MCP lists but the session's pages do not: take_back must still select the handed-over one.
-  const isolated = await call(a, 'browser_tabs', { action: 'new', isolatedContext: 'other' });
+  const isolated = text(await call(a, 'browser_tabs', { action: 'new', isolatedContext: 'other' }));
   // The human types a code and saves; take_back waits for "Saved" and returns the page as they left it.
   let savingAt;
   const takingFront = frontPid();
@@ -204,10 +205,10 @@ try {
   const takenAt = Date.now();
   await typing;
   const inA = text(await call(a, 'browser_evaluate', { function: '() => location.search + " " + code.value + " " + document.title' }));
-  const takenFront = frontPid();
+  const takenFront = giveBack();
   check('take_back waits for the page signal, then the same page is the current tab again, not an isolated-context tab, without the note, and not in front',
-    !isolated.isError && !taken.isError && takenAt > savingAt && inA.includes('"?handover 123456 form"') && takenFront !== chromePid,
-    `${text(taken).replace(/\n/g, ' | ').slice(0, 200)} | ${inA.replace(/\n/g, ' | ')} | in front ${takingFront} before, ${takenFront} after ${isolated.isError ? text(isolated) : ''}`);
+    isolated.includes('[isolatedContext: other]') && !taken.isError && takenAt > savingAt && inA.includes('"?handover 123456 form"') && takenFront !== chromePid,
+    `${text(taken).replace(/\n/g, ' | ').slice(0, 200)} | ${inA.replace(/\n/g, ' | ')} | in front ${takingFront} before, ${takenFront} after | ${isolated.replace(/\n/g, ' | ')}`);
   const unknown = await call(b, 'browser_take_back', { handle: 'NOPE' });
   check('take_back with an unknown handle is refused', unknown.isError && text(unknown).includes('No window with handle'), text(unknown).slice(0, 120));
 
