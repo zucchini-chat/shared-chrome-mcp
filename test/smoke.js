@@ -62,7 +62,7 @@ const site = createServer(async (req, res) => {
 await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${site.address().port}`;
 
-const results = [];
+const results = [], skipped = [];
 const check = (name, ok, detail = '') => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ` - ${ok ? detail.slice(0, 120) : detail}` : ''}`); };
 const text = r => r.content.filter(p => p.type === 'text').map(p => p.text).join('\n');
 // Playwright MCP writes an action's snapshot to a file, relative to the server's cwd, and links it.
@@ -122,10 +122,15 @@ try {
   const pageAt = url => context.pages().find(p => p.url() === url);
   const windowOf = async page => (await (await context.newCDPSession(page)).send('Browser.getWindowForTarget')).windowId;
 
+  // What each session's server logged, for the checks that read it; passed through too.
+  const logs = {};
   const connect = async (name, port = PORT, env = {}) => {
     const client = new Client({ name, version: '0' });
     mkdirSync(join(work, name)); // a project folder of its own, as agents usually have
-    await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, '--port', String(port)], cwd: join(work, name), stderr: 'inherit', env: { ...process.env, ...env } }));
+    const transport = new StdioClientTransport({ command: process.execPath, args: [CLI, '--port', String(port)], cwd: join(work, name), stderr: 'pipe', env: { ...process.env, ...env } });
+    logs[name] = '';
+    transport.stderr.on('data', chunk => { process.stderr.write(chunk); logs[name] += chunk; });
+    await client.connect(transport);
     sessions.push(client);
     return client;
   };
@@ -169,7 +174,19 @@ try {
     `test Chrome ${chromePid}, in front before and after each step ${fronts.map(String)} ${tabErrors.join(' | ')}`);
 
   const ref = snapshot(navB, 'agent-b').match(/link "Open popup" \[ref=(\w+)\]/)?.[1];
+  const clickingFront = frontPid();
+  logs['agent-b'] = '';
   const clicked = await call(b, 'browser_click', { element: 'Open popup link', target: ref });
+  // Chrome brings the popup to the front by itself, as the click counts as the user's; the server must give the front back.
+  if (clickingFront === undefined) skipped.push('the front given back after a popup (which app is in front is unknown: not macOS, or the screen is locked)');
+  else {
+    const gaveBack = () => logs['agent-b'].includes('gave the front back');
+    for (let i = 0; i < 30 && !gaveBack(); i++) await sleep(100);
+    const popupFront = frontPid();
+    check('when Chrome brings a popup an agent opened to the front, the server gives the front back',
+      gaveBack() && popupFront === clickingFront,
+      `in front ${clickingFront} before the click, ${popupFront} after, test Chrome ${chromePid}; server log: ${logs['agent-b'].trim().replace(/\n/g, ' | ')}`);
+  }
   const tabsB = text(await call(b, 'browser_tabs', { action: 'list' }));
   check('a popup opened from a session page joins that session', tabsB.includes('/popup-target') && tabsB.includes('/plain') && !clicked.isError,
     `ref ${ref}; ${tabsB.replace(/\n/g, ' | ').slice(0, 200)}; click: ${text(clicked).replace(/\n/g, ' | ').slice(0, 400)}`);
@@ -193,7 +210,7 @@ try {
 
   await call(a, 'browser_tabs', { action: 'new' });
   await call(a, 'browser_navigate', { url: `${base}/form?handover` });
-  // Chrome itself may have raised the test Chrome for the popup above: give the front back, so only hand_over can bring it there.
+  // In case the server did not give the front back after the popup above: only hand_over may bring the test Chrome there.
   giveBack();
   const handingFront = frontPid();
   const handed = await call(a, 'browser_hand_over', { note: 'Solve the captcha' });
@@ -316,4 +333,5 @@ try {
 
 const failed = results.filter(ok => !ok).length;
 console.log(failed ? `${failed} of ${results.length} checks failed` : `all ${results.length} checks passed`);
+for (const name of skipped) console.log(`SKIPPED ${name}`);
 process.exit(failed ? 1 : 0);
